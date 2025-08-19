@@ -1,0 +1,105 @@
+import asyncio
+import argparse
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+from autogen_agentchat.agents import AssistantAgent
+from autogen_agentchat.teams import RoundRobinGroupChat
+from autogen_agentchat.ui import Console
+from autogen_ext.models.openai import OpenAIChatCompletionClient
+
+
+# ---------- ENV + MODEL ----------
+def get_model(model_name: str) -> OpenAIChatCompletionClient:
+    """Load .env (next to this file) and return an OpenAI client."""
+    load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "OPENAI_API_KEY not found. Create a .env beside this script with:\n"
+            "OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxx"
+        )
+    return OpenAIChatCompletionClient(model=model_name, api_key=api_key)
+
+
+# ---------- TEAM BUILD ----------
+def build_seo_team(model: OpenAIChatCompletionClient, max_turns: int) -> RoundRobinGroupChat:
+    """Planner → Researcher → Writer → Auditor (round-robin)."""
+
+    planner = AssistantAgent(
+        name="Planner",
+        system_message=(
+            "Role: Create a tight SEO brief.\n"
+            "Output strictly:\n"
+            "PLAN:\n- Audience\n- Primary KW\n- 4-6 H2s\n- Internal/External link ideas\n"
+            "Keep it short and structured for the next agent."
+        ),
+        model_client=model,
+    )
+
+    researcher = AssistantAgent(
+        name="Researcher",
+        system_message=(
+            "Role: Provide supporting facts/snippets (India context where useful).\n"
+            "Output strictly:\n"
+            "FACTS:\n- bullet 1 (source?)\n- bullet 2 (source?)\n- ... (6–10 bullets total)\n"
+            "No paragraphs; concise bullets only."
+        ),
+        model_client=model,
+    )
+
+    writer = AssistantAgent(
+        name="Writer",
+        system_message=(
+            "Role: Write ~900 words using PLAN and FACTS.\n"
+            "Include: H1, H2s, short intro, scannable bullets, 1 CTA.\n"
+            "Also output:\n- Meta Title (<=60 chars)\n- Meta Description (150–160 chars)\n"
+            "Begin output with:\nDRAFT:\n<content>"
+        ),
+        model_client=model,
+    )
+
+    auditor = AssistantAgent(
+        name="Auditor",
+        system_message=(
+            "Role: On-page SEO check: H1 present, H2s align with plan, primary KW in H1/first 100 words, "
+            "meta title/description included, at least one internal link idea, readability.\n"
+            "If changes needed, output:\nFIXES:\n- ...\n"
+            "If good, output:\nFINAL:\n<polished draft + meta>"
+        ),
+        model_client=model,
+    )
+
+    # IMPORTANT: pass the agents as a positional list (not keyword)
+    return RoundRobinGroupChat(
+        [planner, researcher, writer, auditor],
+        max_turns=max_turns
+    )
+
+
+# ---------- RUN ----------
+async def run_seo(model_name: str, max_turns: int):
+    model = get_model(model_name)
+    team = build_seo_team(model, max_turns)
+
+    task = (
+        "Topic: Benefits of Local SEO for Clinics in India. "
+        "Primary KW: local SEO for doctors. Audience: clinic owners. "
+        "Tone: practical and trustworthy."
+    )
+
+    await Console(team.run_stream(task=task))
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="SEO blog pipeline (round robin, 4 agents)")
+    parser.add_argument("--model", default="gpt-4o-mini")
+    parser.add_argument("--max-turns", type=int, default=10)
+    args = parser.parse_args()
+
+    await run_seo(args.model, args.max_turns)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
